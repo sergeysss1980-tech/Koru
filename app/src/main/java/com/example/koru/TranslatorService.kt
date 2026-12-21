@@ -73,7 +73,12 @@ class TranslatorService : Service() {
         val mp = mpm.getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data")!!)
         setupRecorder(mp)
 
-        tts = TextToSpeech(this) { tts?.language = Locale("ru") }
+        tts = TextToSpeech(this) { status ->
+            val r = tts?.setLanguage(Locale("ru"))
+            if (status != TextToSpeech.SUCCESS) say("Озвучка не запустилась")
+            else if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)
+                say("В телефоне нет русского голоса для озвучки")
+        }
         setupSpeech()
         showPanel()
         return START_NOT_STICKY
@@ -125,6 +130,8 @@ class TranslatorService : Service() {
                 if (!s.installedOnDeviceLanguages.any { it.startsWith("ko") }) {
                     say("Скачиваю корейский пакет распознавания")
                     r.triggerModelDownload(koIntent())
+                } else {
+                    say("Корейский пакет распознавания есть")
                 }
             }
             override fun onError(error: Int) { say("Проверка пакета, ошибка $error") }
@@ -136,13 +143,16 @@ class TranslatorService : Service() {
             val text = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 ?.firstOrNull()
-            if (!text.isNullOrBlank()) translateAndSpeak(text) else finishOne()
+            if (!text.isNullOrBlank()) {
+                say("4. Распознано: $text")
+                translateAndSpeak(text)
+            } else {
+                say("4. Распознавание вернуло пустоту")
+                finishOne()
+            }
         }
         override fun onError(error: Int) {
-            if (error != SpeechRecognizer.ERROR_NO_MATCH &&
-                error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                say("Ошибка распознавания: код $error")
-            }
+            say("4. Ошибка распознавания: код $error")
             finishOne()
         }
         override fun onReadyForSpeech(p: Bundle?) {}
@@ -158,8 +168,12 @@ class TranslatorService : Service() {
         val t = translator
         if (t == null) { finishOne(); return }
         t.translate(ko)
-            .addOnSuccessListener { ru -> speak(ru); finishOne() }
-            .addOnFailureListener { finishOne() }
+            .addOnSuccessListener { ru ->
+                say("5. Перевод: $ru")
+                speak(ru)
+                finishOne()
+            }
+            .addOnFailureListener { say("5. Ошибка перевода"); finishOne() }
     }
 
     private fun finishOne() {
@@ -170,9 +184,11 @@ class TranslatorService : Service() {
     // Только в главном потоке
     private fun processNext() {
         if (busy || !running) return
+        val r = recognizer
+        if (r == null) { say("Распознаватель не создан"); return }
         val pcm = queue.poll() ?: return
-        val r = recognizer ?: return
         busy = true
+        say("3. Отправляю кусок на распознавание")
 
         val pipe = ParcelFileDescriptor.createPipe()
         val readSide = pipe[0]
@@ -197,16 +213,29 @@ class TranslatorService : Service() {
     private fun startTranslation() {
         running = true
         audio.setStreamVolume(AudioManager.STREAM_MUSIC, origVolume, 0)
+        say("Старт. Громкость оригинала: $origVolume")
         record?.startRecording()
+        say("Состояние записи: ${record?.recordingState} (3 значит идёт)")
         Thread {
             val chunk = ByteArray(16000 * 2 * 5) // 5 секунд
             while (running) {
                 val n = record!!.read(chunk, 0, chunk.size)
-                if (n > 0) {
-                    queue.offer(chunk.copyOf(n))
-                    while (queue.size > 3) queue.poll() // не копим отставание
-                    main.post { processNext() }
+                if (n <= 0) {
+                    say("Ошибка чтения звука: $n")
+                    break
                 }
+                var peak = 0
+                var k = 0
+                while (k + 1 < n) {
+                    val s = ((chunk[k + 1].toInt() shl 8) or (chunk[k].toInt() and 0xFF))
+                        .toShort().toInt()
+                    if (Math.abs(s) > peak) peak = Math.abs(s)
+                    k += 2
+                }
+                say("2. Звук из ролика, уровень: $peak (0 значит тишина)")
+                queue.offer(chunk.copyOf(n))
+                while (queue.size > 3) queue.poll()
+                main.post { processNext() }
             }
         }.start()
     }
