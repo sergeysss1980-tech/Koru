@@ -10,11 +10,26 @@ import android.graphics.drawable.GradientDrawable
 import android.media.*
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.speech.RecognitionListener
+import android.speech.RecognitionSupport
+import android.speech.RecognitionSupportCallback
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.view.*
 import android.widget.*
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
 import java.util.Locale
+import java.util.concurrent.LinkedBlockingQueue
 
 class TranslatorService : Service() {
 
@@ -31,6 +46,12 @@ class TranslatorService : Service() {
     @Volatile private var running = false
     private var origVolume = 3
     private var transVolume = 7
+
+    private val main = Handler(Looper.getMainLooper())
+    private val queue = LinkedBlockingQueue<ByteArray>()
+    private var recognizer: SpeechRecognizer? = null
+    private var translator: Translator? = null
+    private var busy = false
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -53,8 +74,13 @@ class TranslatorService : Service() {
         setupRecorder(mp)
 
         tts = TextToSpeech(this) { tts?.language = Locale("ru") }
+        setupSpeech()
         showPanel()
         return START_NOT_STICKY
+    }
+
+    private fun say(t: String) {
+        main.post { Toast.makeText(this, t, Toast.LENGTH_LONG).show() }
     }
 
     private fun setupRecorder(mp: MediaProjection) {
@@ -68,17 +94,118 @@ class TranslatorService : Service() {
             .setAudioPlaybackCaptureConfig(cfg).build()
     }
 
+    // ---------- Распознавание и перевод ----------
+
+    private fun koIntent(): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+
+    private fun setupSpeech() {
+        val t = Translation.getClient(
+            TranslatorOptions.Builder()
+                .setSourceLanguage(TranslateLanguage.KOREAN)
+                .setTargetLanguage(TranslateLanguage.RUSSIAN).build())
+        translator = t
+        t.downloadModelIfNeeded(DownloadConditions.Builder().build())
+            .addOnSuccessListener { say("Пакет перевода готов") }
+            .addOnFailureListener { say("Не скачался пакет перевода, проверь интернет") }
+
+        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+            say("На телефоне нет встроенного распознавания речи")
+            return
+        }
+        val r = SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+        recognizer = r
+        r.setRecognitionListener(listener)
+        r.checkRecognitionSupport(koIntent(), mainExecutor, object : RecognitionSupportCallback {
+            override fun onSupportResult(s: RecognitionSupport) {
+                if (!s.installedOnDeviceLanguages.any { it.startsWith("ko") }) {
+                    say("Скачиваю корейский пакет распознавания")
+                    r.triggerModelDownload(koIntent())
+                }
+            }
+            override fun onError(error: Int) { say("Проверка пакета, ошибка $error") }
+        })
+    }
+
+    private val listener = object : RecognitionListener {
+        override fun onResults(results: Bundle?) {
+            val text = results
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+            if (!text.isNullOrBlank()) translateAndSpeak(text) else finishOne()
+        }
+        override fun onError(error: Int) {
+            if (error != SpeechRecognizer.ERROR_NO_MATCH &&
+                error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                say("Ошибка распознавания: код $error")
+            }
+            finishOne()
+        }
+        override fun onReadyForSpeech(p: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(v: Float) {}
+        override fun onBufferReceived(b: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onPartialResults(p: Bundle?) {}
+        override fun onEvent(t: Int, p: Bundle?) {}
+    }
+
+    private fun translateAndSpeak(ko: String) {
+        val t = translator
+        if (t == null) { finishOne(); return }
+        t.translate(ko)
+            .addOnSuccessListener { ru -> speak(ru); finishOne() }
+            .addOnFailureListener { finishOne() }
+    }
+
+    private fun finishOne() {
+        busy = false
+        processNext()
+    }
+
+    // Только в главном потоке
+    private fun processNext() {
+        if (busy || !running) return
+        val pcm = queue.poll() ?: return
+        val r = recognizer ?: return
+        busy = true
+
+        val pipe = ParcelFileDescriptor.createPipe()
+        val readSide = pipe[0]
+        val writeSide = pipe[1]
+        Thread {
+            try {
+                ParcelFileDescriptor.AutoCloseOutputStream(writeSide).use { it.write(pcm) }
+            } catch (_: Exception) {}
+        }.start()
+
+        val i = koIntent().apply {
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readSide)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+        }
+        r.startListening(i)
+    }
+
+    // ---------- Запуск и остановка ----------
+
     private fun startTranslation() {
         running = true
         audio.setStreamVolume(AudioManager.STREAM_MUSIC, origVolume, 0)
         record?.startRecording()
         Thread {
-            val chunk = ByteArray(16000 * 2 * 4)
+            val chunk = ByteArray(16000 * 2 * 5) // 5 секунд
             while (running) {
                 val n = record!!.read(chunk, 0, chunk.size)
                 if (n > 0) {
-                    val ru = translateKoToRu(chunk.copyOf(n))
-                    if (ru.isNotBlank()) speak(ru)
+                    queue.offer(chunk.copyOf(n))
+                    while (queue.size > 3) queue.poll() // не копим отставание
+                    main.post { processNext() }
                 }
             }
         }.start()
@@ -87,6 +214,9 @@ class TranslatorService : Service() {
     private fun stopTranslation() {
         running = false
         try { record?.stop() } catch (_: Exception) {}
+        queue.clear()
+        try { recognizer?.cancel() } catch (_: Exception) {}
+        busy = false
         tts?.stop()
     }
 
@@ -97,10 +227,7 @@ class TranslatorService : Service() {
         tts?.speak(text, TextToSpeech.QUEUE_ADD, null, "koru")
     }
 
-    // Сюда позже подключим распознавание корейского и перевод
-    private fun translateKoToRu(pcm: ByteArray): String {
-        return ""
-    }
+    // ---------- Панель ----------
 
     private fun swapTo(v: View) {
         current?.let { wm.removeView(it) }
@@ -146,7 +273,6 @@ class TranslatorService : Service() {
         lp.x = 40
         lp.y = 300
 
-        // Маленький значок
         val b = TextView(this).apply {
             text = "RU"
             setTextColor(Color.WHITE)
@@ -161,7 +287,6 @@ class TranslatorService : Service() {
         }
         bubble = b
 
-        // Полная панель
         val p = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0x88000000.toInt())
@@ -211,9 +336,7 @@ class TranslatorService : Service() {
         p.addView(slider(maxT, transVolume) { transVolume = it })
         panel = p
 
-        // Тащить за заголовок, двойной тап сворачивает
         attachDrag(title, onDouble = { swapTo(b) })
-        // Тащить значок, тап разворачивает
         attachDrag(b, onTap = { swapTo(p) })
 
         swapTo(p)
@@ -222,6 +345,8 @@ class TranslatorService : Service() {
     override fun onDestroy() {
         stopTranslation()
         current?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        try { recognizer?.destroy() } catch (_: Exception) {}
+        translator?.close()
         record?.release()
         tts?.shutdown()
         alive = false
