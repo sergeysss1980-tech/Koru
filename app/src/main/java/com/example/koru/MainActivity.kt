@@ -13,6 +13,7 @@ import android.widget.LinearLayout
 class MainActivity : Activity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        if (TranslatorService.alive) { finish(); return }
         requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO,
             Manifest.permission.POST_NOTIFICATIONS), 1)
         val btn = Button(this).apply { text = "Запустить панель перевода" }
