@@ -10,16 +10,9 @@ import android.graphics.drawable.GradientDrawable
 import android.media.*
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
-import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.ParcelFileDescriptor
-import android.speech.RecognitionListener
-import android.speech.RecognitionSupport
-import android.speech.RecognitionSupportCallback
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.view.*
 import android.widget.*
@@ -28,18 +21,28 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.zip.ZipInputStream
 
 class TranslatorService : Service() {
 
-    companion object { @Volatile var alive = false }
+    companion object {
+        @Volatile var alive = false
+        const val MODEL_NAME = "vosk-model-small-ko-0.22"
+        const val MODEL_URL = "https://alphacephei.com/vosk/models/$MODEL_NAME.zip"
+    }
 
     private lateinit var wm: WindowManager
     private lateinit var audio: AudioManager
     private lateinit var lp: WindowManager.LayoutParams
     private var panel: LinearLayout? = null
-    private var bubble: TextView? = null
     private var current: View? = null
     private var tts: TextToSpeech? = null
     private var record: AudioRecord? = null
@@ -48,10 +51,8 @@ class TranslatorService : Service() {
     private var transVolume = 7
 
     private val main = Handler(Looper.getMainLooper())
-    private val queue = LinkedBlockingQueue<ByteArray>()
-    private var recognizer: SpeechRecognizer? = null
     private var translator: Translator? = null
-    private var busy = false
+    @Volatile private var model: Model? = null
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -79,7 +80,8 @@ class TranslatorService : Service() {
             else if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)
                 say("В телефоне нет русского голоса для озвучки")
         }
-        setupSpeech()
+        setupTranslator()
+        prepareModel()
         showPanel()
         return START_NOT_STICKY
     }
@@ -99,16 +101,9 @@ class TranslatorService : Service() {
             .setAudioPlaybackCaptureConfig(cfg).build()
     }
 
-    // ---------- Распознавание и перевод ----------
+    // ---------- Перевод (ML Kit) ----------
 
-    private fun koIntent(): Intent =
-        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-        }
-
-    private fun setupSpeech() {
+    private fun setupTranslator() {
         val t = Translation.getClient(
             TranslatorOptions.Builder()
                 .setSourceLanguage(TranslateLanguage.KOREAN)
@@ -117,135 +112,93 @@ class TranslatorService : Service() {
         t.downloadModelIfNeeded(DownloadConditions.Builder().build())
             .addOnSuccessListener { say("Пакет перевода готов") }
             .addOnFailureListener { say("Не скачался пакет перевода, проверь интернет") }
-
-        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
-            say("На телефоне нет встроенного распознавания речи")
-            return
-        }
-        val r = SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
-        recognizer = r
-        r.setRecognitionListener(listener)
-        r.checkRecognitionSupport(koIntent(), mainExecutor, object : RecognitionSupportCallback {
-            override fun onSupportResult(s: RecognitionSupport) {
-                if (!s.installedOnDeviceLanguages.any { it.startsWith("ko") }) {
-                    say("Скачиваю корейский пакет распознавания")
-                    r.triggerModelDownload(koIntent())
-                } else {
-                    say("Корейский пакет распознавания есть")
-                }
-            }
-            override fun onError(error: Int) { say("Проверка пакета, ошибка $error") }
-        })
-    }
-
-    private val listener = object : RecognitionListener {
-        override fun onResults(results: Bundle?) {
-            val text = results
-                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
-            if (!text.isNullOrBlank()) {
-                say("4. Распознано: $text")
-                translateAndSpeak(text)
-            } else {
-                say("4. Распознавание вернуло пустоту")
-                finishOne()
-            }
-        }
-        override fun onError(error: Int) {
-            say("4. Ошибка распознавания: код $error")
-            finishOne()
-        }
-        override fun onReadyForSpeech(p: Bundle?) {}
-        override fun onBeginningOfSpeech() {}
-        override fun onRmsChanged(v: Float) {}
-        override fun onBufferReceived(b: ByteArray?) {}
-        override fun onEndOfSpeech() {}
-        override fun onPartialResults(p: Bundle?) {}
-        override fun onEvent(t: Int, p: Bundle?) {}
     }
 
     private fun translateAndSpeak(ko: String) {
-        val t = translator
-        if (t == null) { finishOne(); return }
-        t.translate(ko)
-            .addOnSuccessListener { ru ->
-                say("5. Перевод: $ru")
+        translator?.translate(ko)
+            ?.addOnSuccessListener { ru ->
+                say("$ko\n→ $ru")
                 speak(ru)
-                finishOne()
             }
-            .addOnFailureListener { say("5. Ошибка перевода"); finishOne() }
+            ?.addOnFailureListener { say("Ошибка перевода") }
     }
 
-    private fun finishOne() {
-        busy = false
-        processNext()
-    }
+    // ---------- Распознавание (Vosk) ----------
 
-    // Только в главном потоке
-    private fun processNext() {
-        if (busy || !running) return
-        val r = recognizer
-        if (r == null) { say("Распознаватель не создан"); return }
-        val pcm = queue.poll() ?: return
-        busy = true
-        say("3. Отправляю кусок на распознавание")
-
-        val pipe = ParcelFileDescriptor.createPipe()
-        val readSide = pipe[0]
-        val writeSide = pipe[1]
+    private fun prepareModel() {
         Thread {
             try {
-                ParcelFileDescriptor.AutoCloseOutputStream(writeSide).use { it.write(pcm) }
-            } catch (_: Exception) {}
-        }.start()
-
-        val i = koIntent().apply {
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readSide)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
-        }
-        r.startListening(i)
-    }
-
-    // ---------- Запуск и остановка ----------
-
-    private fun startTranslation() {
-        running = true
-        audio.setStreamVolume(AudioManager.STREAM_MUSIC, origVolume, 0)
-        say("Старт. Громкость оригинала: $origVolume")
-        record?.startRecording()
-        say("Состояние записи: ${record?.recordingState} (3 значит идёт)")
-        Thread {
-            val chunk = ByteArray(16000 * 2 * 5) // 5 секунд
-            while (running) {
-                val n = record!!.read(chunk, 0, chunk.size)
-                if (n <= 0) {
-                    say("Ошибка чтения звука: $n")
-                    break
+                val dir = File(filesDir, MODEL_NAME)
+                val done = File(filesDir, "$MODEL_NAME.done")
+                if (!done.exists()) {
+                    say("Скачиваю корейскую модель, около 80 МБ. Подожди")
+                    dir.deleteRecursively()
+                    val conn = URL(MODEL_URL).openConnection() as HttpURLConnection
+                    conn.connectTimeout = 20000
+                    conn.readTimeout = 60000
+                    ZipInputStream(conn.inputStream.buffered()).use { zin ->
+                        var e = zin.nextEntry
+                        while (e != null) {
+                            val out = File(filesDir, e.name)
+                            if (!out.canonicalPath.startsWith(filesDir.canonicalPath)) {
+                                throw Exception("Плохой архив")
+                            }
+                            if (e.isDirectory) out.mkdirs()
+                            else {
+                                out.parentFile?.mkdirs()
+                                FileOutputStream(out).use { zin.copyTo(it) }
+                            }
+                            e = zin.nextEntry
+                        }
+                    }
+                    done.writeText("ok")
+                    say("Модель скачана")
                 }
-                var peak = 0
-                var k = 0
-                while (k + 1 < n) {
-                    val s = ((chunk[k + 1].toInt() shl 8) or (chunk[k].toInt() and 0xFF))
-                        .toShort().toInt()
-                    if (Math.abs(s) > peak) peak = Math.abs(s)
-                    k += 2
-                }
-                say("2. Звук из ролика, уровень: $peak (0 значит тишина)")
-                queue.offer(chunk.copyOf(n))
-                while (queue.size > 3) queue.poll()
-                main.post { processNext() }
+                model = Model(dir.absolutePath)
+                say("Распознавание готово. Можно начинать перевод")
+            } catch (e: Exception) {
+                say("Не удалось подготовить модель: ${e.message}")
             }
         }.start()
+    }
+
+    private fun startTranslation(): Boolean {
+        val m = model
+        if (m == null) {
+            say("Модель ещё загружается, подожди")
+            return false
+        }
+        running = true
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC, origVolume, 0)
+        say("Старт. Громкость оригинала: ${audio.getStreamVolume(AudioManager.STREAM_MUSIC)}")
+        record?.startRecording()
+        Thread {
+            val rec = Recognizer(m, 16000f)
+            val buf = ByteArray(16000) // полсекунды звука
+            try {
+                while (running) {
+                    val n = record!!.read(buf, 0, buf.size)
+                    if (n <= 0) {
+                        say("Ошибка чтения звука: $n")
+                        break
+                    }
+                    if (rec.acceptWaveForm(buf, n)) {
+                        val text = JSONObject(rec.result).optString("text", "").trim()
+                        if (text.isNotBlank()) main.post { translateAndSpeak(text) }
+                    }
+                }
+            } catch (e: Exception) {
+                say("Ошибка распознавания: ${e.message}")
+            } finally {
+                rec.close()
+            }
+        }.start()
+        return true
     }
 
     private fun stopTranslation() {
         running = false
         try { record?.stop() } catch (_: Exception) {}
-        queue.clear()
-        try { recognizer?.cancel() } catch (_: Exception) {}
-        busy = false
         tts?.stop()
     }
 
@@ -314,7 +267,6 @@ class TranslatorService : Service() {
                 setColor(0xCC1565C0.toInt())
             }
         }
-        bubble = b
 
         val p = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -342,7 +294,7 @@ class TranslatorService : Service() {
             text = "Начать перевод"
             setOnClickListener {
                 if (running) { stopTranslation(); text = "Начать перевод" }
-                else { startTranslation(); text = "Остановить перевод" }
+                else if (startTranslation()) { text = "Остановить перевод" }
             }
         }
         fun label(t: String) = TextView(this).apply { text = t; setTextColor(Color.WHITE) }
@@ -374,7 +326,6 @@ class TranslatorService : Service() {
     override fun onDestroy() {
         stopTranslation()
         current?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        try { recognizer?.destroy() } catch (_: Exception) {}
         translator?.close()
         record?.release()
         tts?.shutdown()
